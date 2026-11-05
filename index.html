@@ -1937,29 +1937,38 @@ function extractIPOSections(rows){
   const mbEnds = [expertsStart, listingHdrIdx, subsStart].filter(i => i > mbSearchStart);
   const mbSearchEnd = mbEnds.length ? Math.min(...mbEnds) : rows.length;
   const looksLikeSizeText = v => { const s=String(v||'').trim(); return /\d/.test(s) && /cr/i.test(s); };
+  // Column positions come from the table's OWN header row ("IPO Size", "IPO Price Band") rather
+  // than guessing from cell contents — whatever format the size cell has (text "₹183.06 Cr.",
+  // a plain number, a number with a custom "Cr" format), it's read from the right column.
+  const hdr = mbHeaderIdx > 0 ? rows[mbHeaderIdx].map(c => String(c||'').toLowerCase()) : [];
+  const sizeCol = hdr.findIndex(c => c.includes('size'));
+  const bandCol = hdr.findIndex(c => c.includes('band'));
+  const fmtSize = raw => {
+    const t = String(raw||'').trim();
+    if(!t || t==='—' || t==='-') return '—';
+    if(/cr/i.test(t)) return t;                       // already "₹183.06 Cr." — show as-is
+    const num = parseFloat(t.replace(/[^0-9.]/g,''));  // "183.06", "₹183.06", "1,200"
+    if(!isNaN(num) && /\d/.test(t)) return '₹'+num.toLocaleString('en-IN',{maximumFractionDigits:2})+' Cr.';
+    return t;
+  };
   const seenMB = new Set();
   const mainboardIPO = mbSearchStart >= 0
     ? rows.slice(mbSearchStart, mbSearchEnd)
         .filter(r => r[0] && r[0].trim() && clean(r[0])!=='company' && clean(r[0])!=='ipo name' && looksLikeDateRange(r[1]))
         .filter(r => { const key=clean(r[0]); if(seenMB.has(key)) return false; seenMB.add(key); return true; })
         .map(r => {
-          // Size: sheet now sends display text ("₹183.06 Cr.") — use as-is; older sheets sent a
-          // plain number, which we still format ourselves.
-          let ipoSizeDisplay = '—';
-          const sizeText = r.slice(2).find(c => looksLikeSizeText(c));
-          if(sizeText){
-            ipoSizeDisplay = String(sizeText).trim();
-          } else {
+          let ipoSizeDisplay = sizeCol >= 0 ? fmtSize(r[sizeCol]) : '—';
+          // Header missing/misaligned, or that cell empty: fall back to content detection.
+          if(ipoSizeDisplay === '—'){
+            const sizeText = r.slice(2).find(c => looksLikeSizeText(c));
             const rawNum = r.slice(2).find(c => looksLikePlainNumber(c));
-            if(rawNum){
-              const num = parseFloat(String(rawNum).replace(/,/g,''));
-              if(!isNaN(num)) ipoSizeDisplay = '₹'+num.toLocaleString('en-IN',{maximumFractionDigits:2})+' Cr.';
-            }
+            if(sizeText) ipoSizeDisplay = fmtSize(sizeText);
+            else if(rawNum) ipoSizeDisplay = fmtSize(rawNum);
           }
-          // Price band: new column ("₹78 to ₹82"). Ignore plain-number cells (old sheet's size dup)
-          // and the size cell itself.
-          const bandCell = r.slice(2).find(c => c && String(c).trim() && !looksLikePlainNumber(c) && !looksLikeSizeText(c));
-          return {company:r[0], ipoDate:r[1]||'—', ipoSize: ipoSizeDisplay, priceBand: bandCell ? String(bandCell).trim() : '—'};
+          if(ipoSizeDisplay === '—') console.warn('[IPO size missing]', r[0], '- raw row:', JSON.stringify(r.slice(0,6)));
+          let bandRaw = bandCol >= 0 ? String(r[bandCol]||'').trim() : '';
+          if(!bandRaw) bandRaw = String(r.slice(2).find(c => c && String(c).trim() && !looksLikePlainNumber(c) && !looksLikeSizeText(c)) || '').trim();
+          return {company:r[0], ipoDate:r[1]||'—', ipoSize: ipoSizeDisplay, priceBand: bandRaw || '—'};
         })
     : [];
 
