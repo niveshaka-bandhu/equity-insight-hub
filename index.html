@@ -1898,6 +1898,20 @@ function parseIPODateRange(str, refDate){
   const MONTHS = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
   const monthIdx = name => MONTHS.findIndex(m => name.toLowerCase().startsWith(m));
 
+  // Newer sheet formats name BOTH months: "1 Dec 2026 – 3 Dec 2026" (Mainboard table) and
+  // "25 Nov - 27 Nov" (GMP table). Years are optional; when absent, assume the reference year and
+  // roll the end into next year if it would otherwise land before the start (Dec -> Jan IPOs).
+  const fullRange = s.match(/^(\d{1,2})\s+([A-Za-z]{3,})\.?\s*(\d{4})?\s*[-–—]\s*(\d{1,2})\s+([A-Za-z]{3,})\.?\s*(\d{4})?/);
+  if(fullRange){
+    const m1=monthIdx(fullRange[2]), m2=monthIdx(fullRange[5]);
+    if(m1<0||m2<0) return {start:null, end:null};
+    const y1 = fullRange[3] ? +fullRange[3] : ref.getFullYear();
+    let y2 = fullRange[6] ? +fullRange[6] : y1;
+    const start = new Date(y1,m1,+fullRange[1]);
+    let end = new Date(y2,m2,+fullRange[4]);
+    if(!fullRange[6] && end < start) end = new Date(y2+1,m2,+fullRange[4]);
+    return {start, end};
+  }
   const rangeMatch = s.match(/^(\d{1,2})\s*[-–]\s*(\d{1,2})\s+([A-Za-z]{3,})/);
   if(rangeMatch){
     const d1=+rangeMatch[1], d2=+rangeMatch[2], mIdx=monthIdx(rangeMatch[3]);
@@ -1957,20 +1971,48 @@ function extractIPOSections(rows){
                      .filter(r => r && clean(r[0])!=='company name')
                      .filter(r => r.slice(1).some(c => c && String(c).trim()))
                      .filter(isNotSME);
-  const gmpEnd = rows.findIndex((r,i) => i > gmpStart && clean(r[0])==='company' && String(r[1]||'').toLowerCase().includes('issue date'));
-  const gmp    = gmpStart > 0
-               // Content-validated: only rows whose GMP column is a pure money/number value are kept,
-               // so date-range rows (Mainboard IPO) or rating rows (Expert's Advice) never leak in
-               // even if the index window happens to reach that far.
-               ? rows.slice(gmpStart+2, gmpEnd > 0 ? gmpEnd : gmpStart+25)
-                     .filter(r => r[0]&&r[0].trim()&&clean(r[0])!=='ipo name'&&looksLikeMoneyOnly(r[1]))
-               : [];
+  const gmpEnd = rows.findIndex((r,i) => i > gmpStart && clean(r[0])==='company' && String(r[1]||'').toLowerCase().includes('date'));
+  // GMP columns are looked up from the table's OWN header row, then normalised into one canonical
+  // layout: [0]=Name [1]=GMP [2]=Trend [3]=PriceBand [4]=%Change/EstGain [5]=Date [6]=Type [7]=Status [8]=Updated.
+  // The sheet's GMP table has changed shape more than once (Est. Gain -> % Change, Type + Status
+  // columns added, "Name\nStatus" merged cells before that) — mapping by header text means the next
+  // reshuffle only needs the header words to stay recognisable, not fixed column positions.
+  const gmpHdr = gmpStart > 0 ? (rows[gmpStart+1]||[]).map(c => String(c||'').replace(/\*/g,'').trim().toLowerCase()) : [];
+  const gHas = gmpHdr.some(h => h.includes('gmp'));
+  const gCol = (test, fallback) => { const i = gmpHdr.findIndex(test); return i >= 0 ? i : (gHas ? -1 : fallback); };
+  const gmpCols = {
+    gmp:    gCol(h => h.includes('gmp'), 1),
+    trend:  gCol(h => h.includes('trend'), 2),
+    band:   gCol(h => h.includes('band'), 3),
+    chg:    gCol(h => h.includes('change') || h.includes('est'), 4),
+    date:   gCol(h => h==='date' || h==='dates' || h.includes('open date'), 5),
+    type:   gCol(h => h==='type' || h.includes('category'), -1),
+    status: gCol(h => h.includes('status'), -1),
+    upd:    gCol(h => h.includes('updated'), 7),
+  };
+  const gmp = gmpStart > 0
+    // Content-validated: only rows whose GMP column is a pure money/number value are kept, so
+    // date-range rows (Mainboard IPO), rating rows or "#N/A" error rows never leak in even if the
+    // index window happens to reach that far.
+    ? rows.slice(gmpStart+2, gmpEnd > 0 ? gmpEnd : gmpStart+25)
+          .filter(r => r[0]&&r[0].trim()&&!/^#/.test(r[0].trim())&&clean(r[0])!=='ipo name'&&looksLikeMoneyOnly(r[gmpCols.gmp]))
+          .map(r => {
+            const at = i => i >= 0 ? String(r[i]==null?'':r[i]).trim() : '';
+            let name = String(r[0]).trim(), status = at(gmpCols.status);
+            // Older layout: status glued onto the name cell ("Jio Platforms\nUpcoming").
+            if(!status && /\n/.test(name)){ const parts=name.split(/\n+/); name=parts[0].trim(); status=parts.slice(1).join(' ').trim(); }
+            return [name, at(gmpCols.gmp), at(gmpCols.trend), at(gmpCols.band), at(gmpCols.chg), at(gmpCols.date), at(gmpCols.type), status, at(gmpCols.upd)];
+          })
+          // Mainboard only — the sheet's GMP table also carries NSE Emerge / BSE SME rows (Type column);
+          // those are dropped, same as the other IPO sections. Rows with no Type value are kept (older layout).
+          .filter(r => !r[6] || /main/i.test(r[6]))
+    : [];
   // Expert's Advice section removed from display (sheet source stopped updating) — expertsStart
   // is still detected above purely as a boundary marker for the Mainboard IPO scan below.
   const subs = subsStart > 0
              ? (()=>{ const seenSub=new Set();
                  return rows.slice(subsStart+2)
-                   .filter(r => r[0]&&r[0].trim()&&clean(r[0])!=='ipo'&&clean(r[0])!=='ipo name')
+                   .filter(r => r[0]&&r[0].trim()&&!/^#/.test(r[0].trim())&&clean(r[0])!=='ipo'&&clean(r[0])!=='ipo name')
                    .filter(isNotSME)
                    // sheet can repeat a row (e.g. same IPO twice) — show each IPO once
                    .filter(r => { const k=clean(r[0]); if(seenSub.has(k)) return false; seenSub.add(k); return true; }); })()
@@ -1992,7 +2034,7 @@ function extractIPOSections(rows){
   // next — the Mainboard IPO Listing block now sits directly below this table and its rows ALSO
   // look like date ranges, so without this bound they'd be pulled into this table too.
   const mbHeaderIdx = gmpStart > 0
-    ? rows.findIndex((r,i) => i > gmpStart && clean(r[0])==='company' && String(r[1]||'').toLowerCase().includes('ipo date'))
+    ? rows.findIndex((r,i) => i > gmpStart && clean(r[0])==='company' && String(r[1]||'').toLowerCase().includes('date'))
     : -1;
   const mbSearchStart = mbHeaderIdx > 0 ? mbHeaderIdx+1 : (gmpStart > 0 ? gmpStart+2 : -1);
   const listingHdrIdx = findIdx('Mainboard IPO Listing');
@@ -2005,6 +2047,7 @@ function extractIPOSections(rows){
   const hdr = mbHeaderIdx > 0 ? rows[mbHeaderIdx].map(c => String(c||'').toLowerCase()) : [];
   const sizeCol = hdr.findIndex(c => c.includes('size'));
   const bandCol = hdr.findIndex(c => c.includes('band'));
+  const lotCol = hdr.findIndex(c => c.includes('lot'));
   const fmtSize = raw => {
     const t = String(raw||'').trim();
     if(!t || t==='—' || t==='-') return '—';
@@ -2015,13 +2058,13 @@ function extractIPOSections(rows){
   };
   // Diagnostic: shows which build is running and exactly what the Mainboard table looks like by
   // the time it reaches the parser (open the browser console to read it).
-  console.info('[IPO parse] build ipo-size-v3 | header row idx:', mbHeaderIdx, '| header:', JSON.stringify(hdr),
+  console.info('[IPO parse] build ipo-parse-v4 | header row idx:', mbHeaderIdx, '| header:', JSON.stringify(hdr),
     '| sizeCol:', sizeCol, '| bandCol:', bandCol, '| first data row:',
     JSON.stringify(mbSearchStart>=0 ? rows[mbSearchStart] : null), '| total rows:', rows.length);
   const seenMB = new Set();
   const mainboardIPO = mbSearchStart >= 0
     ? rows.slice(mbSearchStart, mbSearchEnd)
-        .filter(r => r[0] && r[0].trim() && clean(r[0])!=='company' && clean(r[0])!=='ipo name' && looksLikeDateRange(r[1]))
+        .filter(r => r[0] && r[0].trim() && !/^#/.test(r[0].trim()) && clean(r[0])!=='company' && clean(r[0])!=='ipo name' && (looksLikeDateRange(r[1]) || /^\s*tba/i.test(String(r[1]||''))))
         .filter(r => { const key=clean(r[0]); if(seenMB.has(key)) return false; seenMB.add(key); return true; })
         .map(r => {
           let ipoSizeDisplay = sizeCol >= 0 ? fmtSize(r[sizeCol]) : '—';
@@ -2035,7 +2078,12 @@ function extractIPOSections(rows){
           if(ipoSizeDisplay === '—') console.warn('[IPO size missing]', r[0], '- raw row:', JSON.stringify(r.slice(0,6)));
           let bandRaw = bandCol >= 0 ? String(r[bandCol]||'').trim() : '';
           if(!bandRaw) bandRaw = String(r.slice(2).find(c => c && String(c).trim() && !looksLikePlainNumber(c) && !looksLikeSizeText(c)) || '').trim();
-          return {company:r[0], ipoDate:r[1]||'—', ipoSize: ipoSizeDisplay, priceBand: bandRaw || '—'};
+          // Min lot: "87" -> "87 shares"; "0 shares" / blank / "TBA" = not announced yet -> "—"
+          let lot = lotCol >= 0 ? String(r[lotCol]||'').trim() : '';
+          if(/^[\d,]+$/.test(lot) && parseInt(lot.replace(/,/g,''),10) > 0) lot = lot+' shares';
+          else if(!/[1-9]/.test(lot)) lot = '—';
+          if(/^[₹\s0.\-–]*$/.test(bandRaw)) bandRaw = '';   // "₹0" placeholder = price band not announced
+          return {company:r[0], ipoDate:r[1]||'—', ipoSize: ipoSizeDisplay, priceBand: bandRaw || 'TBA', minLot: lot||'—'};
         })
     : [];
 
@@ -2052,7 +2100,7 @@ function extractIPOSections(rows){
   const listingEnd = subsStart > 0 ? subsStart : rows.length;
   const listingIPO = listingStart > 0
     ? rows.slice(listingStart+2, listingEnd)
-        .filter(r => r[0] && r[0].trim() && clean(r[0])!=='ipo')
+        .filter(r => r[0] && r[0].trim() && !/^#/.test(r[0].trim()) && clean(r[0])!=='ipo')
         .map(r => ({
           company: r[0],
           ipoDate: r[1] || '—',
@@ -2064,6 +2112,18 @@ function extractIPOSections(rows){
     : [];
 
   return {mainboardIPO, gmp, subs, listed, listingIPO};
+}
+
+/* "1 Dec 2026 – 3 Dec 2026" -> "1–3 Dec 2026"; across months "29 Nov – 2 Dec 2026"; anything else
+   (TBA, "28-30 October", free text) is shown exactly as the sheet has it. */
+function fmtIPODates(raw){
+  const t = String(raw||'').trim();
+  const m = t.match(/^(\d{1,2})\s+([A-Za-z]{3,})\.?\s*(\d{4})?\s*[-–—]\s*(\d{1,2})\s+([A-Za-z]{3,})\.?\s*(\d{4})?$/);
+  if(!m) return t || '—';
+  const [, d1, m1, y1, d2, m2, y2] = m;
+  const yr = y2 || y1 || '';
+  if(m1.slice(0,3).toLowerCase() === m2.slice(0,3).toLowerCase()) return d1+'–'+d2+' '+m2+(yr?' '+yr:'');
+  return d1+' '+m1+' – '+d2+' '+m2+(yr?' '+yr:'');
 }
 
 function renderIPO(rows){
@@ -2151,41 +2211,48 @@ function renderIPO(rows){
   const fmtGmpUpdated = raw => {
     const s=String(raw||'').trim();
     if(!s || s==='—') return '—';
+    // Date-only ("30-Nov-2026") or midnight-stamped ("30 Nov, 0:00") values: show just the date —
+    // a "00:00" time there is an artefact of the source, not a real update time.
+    const m=s.match(/^(\d{1,2})[\s-]([A-Za-z]{3})[A-Za-z]*(?:[\s-](\d{4}))?(?:,?\s*(\d{1,2}):(\d{2}))?$/);
+    if(m){
+      const base=m[1]+' '+m[2].charAt(0).toUpperCase()+m[2].slice(1).toLowerCase();
+      const hh=m[4], mm=m[5];
+      if(hh!=null && !(+hh===0 && +mm===0)) return base+', '+hh.padStart(2,'0')+':'+mm;
+      return base;
+    }
     const d=new Date(s);
     if(isNaN(d)) return s; // unparseable — show the raw text rather than nothing
     return d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})+', '+d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',hour12:false});
   };
-  const gmpBody = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px">
+  const gmpBody = !gmp.length ? emptyStateHTML('No GMP data yet','Grey market premiums appear here for Mainboard IPOs as they\'re reported','📈') : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px">
     ${gmp.map((r,i)=>{
-      const pos=!String(r[1]||'').trim().startsWith('-')&&parseFloat(String(r[1]).replace(/[^\d.-]/g,''))>0;
-      const color=pos?'var(--green)':'var(--red)';
-      const bg=pos?'rgba(47,158,94,.07)':'rgba(224,86,47,.07)';
-      const bc=pos?'rgba(47,158,94,.2)':'rgba(224,86,47,.2)';
+      // Canonical GMP row (see extractIPOSections): r[0]=Name r[1]=GMP r[2]=Trend r[3]=PriceBand
+      // r[4]=%Change r[5]=Date r[6]=Type r[7]=Status r[8]=Last Updated
+      const gmpNum=parseFloat(String(r[1]).replace(/[^\d.-]/g,''));
+      const isZero=isNaN(gmpNum)||gmpNum===0;
+      const neg=String(r[1]||'').trim().startsWith('-')||gmpNum<0;
+      const color=isZero?'#6b6b6b':neg?'var(--red)':'var(--green)';
+      const bg=isZero?'rgba(107,107,107,.06)':neg?'rgba(224,86,47,.07)':'rgba(47,158,94,.07)';
+      const bc=isZero?'rgba(107,107,107,.2)':neg?'rgba(224,86,47,.2)':'rgba(47,158,94,.2)';
       const elId=`si-ipo-gmp-${i}`;
-      // Column mapping (matches the actual sheet header row exactly:
-      // IPO Name, IPO GMP, Trend, Price Band, Est. Listing, Date, Status, Last Updated):
-      // r[0]=Name r[1]=GMP r[2]=Trend r[3]=PriceBand r[4]=EstListing r[5]=Date r[6]=Status r[7]=Updated
-      pushSearch('ipo','IPO · GMP',r[0],'GMP '+st(r[1])+' · '+st(r[6])+' · Est. listing '+st(r[4]),elId);
+      const statusRaw=st(r[7]);
+      const typeRaw=st(r[6]);
+      pushSearch('ipo','IPO · GMP',r[0],'GMP '+st(r[1])+(statusRaw!=='—'?' · '+statusRaw:'')+(st(r[4])!=='—'?' · '+st(r[4]):''),elId);
       // ipowatch.in URL pattern: lowercase company name, spaces -> hyphens, trailing "-ipo"
       const slug=String(r[0]||'').trim().toLowerCase().replace(/[^a-z0-9\s-]/g,'').replace(/\s+/g,'-');
       const ipowatchUrl='https://ipowatch.in/'+slug+'-ipo/';
-      // "Last Updated" (col H) came through blank even though the sheet visibly has it — same
-      // array-formula-spill export issue seen with IPO Size. Same fix: if the expected column
-      // is blank, scan the rest of the row for a cell that's actually shaped like a date+time.
-      let updatedRaw=r[7];
-      if(!updatedRaw || !String(updatedRaw).trim() || String(updatedRaw).trim()==='—'){
-        const found=r.slice(8).find(c=>/\d{1,2}\s+[A-Za-z]{3,}.*\d{1,2}:\d{2}/.test(String(c||'')));
-        if(found) updatedRaw=found;
-      }
-      // Status (Upcoming / Open / Closed) — col G, already in the sheet, just not shown until now.
-      // Matched loosely (case-insensitive substring) rather than an exact enum, since the sheet's
-      // exact wording ("Open Now" vs "Open", etc.) isn't guaranteed to stay perfectly consistent.
-      const statusRaw=st(r[6]);
+      const updatedRaw=r[8];
+      // Status matched loosely (case-insensitive substring) — exact wording isn't guaranteed stable.
       const statusL=statusRaw.toLowerCase();
       const statusClass = statusL.includes('open') ? 'badge-green' : statusL.includes('upcoming') ? 'badge-orange' : 'badge-gray';
+      // Trend arrow from the sheet: ↑ rising / ↓ falling / → flat (GMP direction, NOT the sign of the premium)
+      const tr=String(r[2]||'').trim();
+      const trendColor = /↑|🟢|▲/.test(tr) ? 'var(--green)' : /↓|🔴|▼/.test(tr) ? 'var(--red)' : '#999999';
+      const trendHtml = tr ? `<span title="GMP trend" style="font-size:15px;font-weight:700;color:${trendColor};margin-left:6px">${tr}</span>` : '';
+      const bandTxt = /^[₹\s0.\-–]*$/.test(String(r[3]||'')) ? 'TBA' : st(r[3]);
       return `<div id="${elId}" style="border:1px solid ${bc};background:${bg};border-radius:10px;padding:12px 14px">
         <div style="margin-bottom:6px;display:flex;gap:5px;flex-wrap:wrap">
-          ${tbadge('Mainboard')}
+          ${typeRaw!=='—' ? tbadge(typeRaw) : tbadge('Mainboard')}
           ${statusRaw!=='—'?`<span class="badge ${statusClass}" style="text-transform:uppercase">${statusRaw}</span>`:''}
         </div>
         <a href="${ipowatchUrl}" target="_blank" rel="noopener" style="font-size:12px;font-weight:700;color:#1a1a1a;margin-bottom:8px;
@@ -2195,11 +2262,11 @@ function renderIPO(rows){
         <div style="display:flex;justify-content:space-between;align-items:baseline">
           <div>
             <div style="font-size:9px;color:#6b6b6b;text-transform:uppercase;letter-spacing:.4px">GMP</div>
-            <div style="font-family:'Space Grotesk',sans-serif;font-size:22px;font-weight:700;color:${color}">${st(r[1])}</div>
+            <div style="font-family:'Space Grotesk',sans-serif;font-size:22px;font-weight:700;color:${color}">${st(r[1])}${trendHtml}</div>
           </div>
           <div style="text-align:right">
             <div style="font-size:9px;color:#6b6b6b;text-transform:uppercase;letter-spacing:.4px">Price Band</div>
-            <div style="font-size:12px;font-weight:600;color:#1a1a1a">${st(r[3])}</div>
+            <div style="font-size:12px;font-weight:600;color:${bandTxt==='TBA'?'#999999':'#1a1a1a'}">${bandTxt}</div>
           </div>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:6px;gap:8px">
@@ -2214,7 +2281,7 @@ function renderIPO(rows){
   </div>`;
 
   // Subscription — card grid
-  const subsBody = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px">
+  const subsBody = !subs.length ? emptyStateHTML('No subscription data yet','Live subscription figures appear here once the sheet refreshes','📊') : `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px">
     ${subs.map((r,i)=>{
       const elId=`si-ipo-subs-${i}`;
       pushSearch('ipo','IPO · Subscription',r[0],'Total subscription '+f(r[6])+'×',elId);
@@ -2245,16 +2312,17 @@ function renderIPO(rows){
 
   // Mainboard IPO — Company / IPO Date / IPO Size table
   const mainboardBody = `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">
-    <thead><tr>${['Company','IPO Date','IPO Size','Price Band']
+    <thead><tr>${['Company','IPO Date','Price Band','Min Lot','IPO Size']
       .map((h,i)=>`<th style="font-size:10px;font-weight:700;color:#6b6b6b;padding:7px 10px;border-bottom:1px solid var(--bdr);text-align:${i===0?'left':'center'};white-space:nowrap">${h}</th>`).join('')}</tr></thead>
     <tbody>${mainboardIPO.map((r,i)=>{
       const elId=`si-ipo-mainboard-${i}`;
-      pushSearch('ipo','IPO · Mainboard',r.company,r.ipoDate+' · '+r.ipoSize+(r.priceBand&&r.priceBand!=='—'?' · '+r.priceBand:''),elId);
+      pushSearch('ipo','IPO · Mainboard',r.company,fmtIPODates(r.ipoDate)+(r.priceBand&&r.priceBand!=='TBA'?' · '+r.priceBand:''),elId);
       return `<tr id="${elId}" style="border-bottom:1px solid rgba(58,45,127,.20)">
         <td style="padding:8px 10px;font-size:12px;text-align:left"><strong>${f(r.company)}</strong></td>
-        <td style="padding:8px 10px;font-size:12px;text-align:center">${f(r.ipoDate)}</td>
-        <td style="padding:8px 10px;font-size:12px;text-align:center;font-family:'Space Grotesk',sans-serif">${f(r.ipoSize)}</td>
-        <td style="padding:8px 10px;font-size:12px;text-align:center;font-family:'Space Grotesk',sans-serif;white-space:nowrap">${f(r.priceBand)}</td>
+        <td style="padding:8px 10px;font-size:12px;text-align:center;white-space:nowrap">${fmtIPODates(r.ipoDate)}</td>
+        <td style="padding:8px 10px;font-size:12px;text-align:center;font-family:'Space Grotesk',sans-serif;white-space:nowrap;color:${r.priceBand==='TBA'?'#999999':'#1a1a1a'}">${f(r.priceBand)}</td>
+        <td style="padding:8px 10px;font-size:12px;text-align:center;font-family:'Space Grotesk',sans-serif;white-space:nowrap;color:${r.minLot==='—'?'#999999':'#1a1a1a'}">${f(r.minLot)}</td>
+        <td style="padding:8px 10px;font-size:12px;text-align:center;font-family:'Space Grotesk',sans-serif;white-space:nowrap;color:${/announced|tba|—/i.test(r.ipoSize)?'#999999':'#1a1a1a'}">${f(r.ipoSize)}</td>
       </tr>`;
     }).join('')}</tbody>
   </table></div>`;
