@@ -2129,7 +2129,11 @@ function fmtIPODates(raw){
 function renderIPO(rows){
   const st = v => String(v||'').replace(/\*/g,'').trim() || '—';
   const clean = v => String(v||'').replace(/\*/g,'').trim().toLowerCase();
-  const {mainboardIPO, gmp, subs, listed, listingIPO} = extractIPOSections(rows);
+  const {mainboardIPO, gmp, listed} = extractIPOSections(rows);
+  // Mainboard IPO Listing + Subscription Status panels removed from the page (their sheet sections
+  // can't be fetched reliably). Kept as empty lists so the card builders below render nothing and
+  // register no search entries; the parsing in extractIPOSections is left intact for easy restore.
+  const subs = [], listingIPO = [];
 
   const tbadge = t => `<span class="bd ${/main/i.test(st(t))?'bd-a':'bd-g'}">${st(t)||'—'}</span>`;
 
@@ -2360,9 +2364,7 @@ function renderIPO(rows){
   $('s-ipo').innerHTML=`
     <div class="stitle">IPO Corner</div>
     ${panel('','Mainboard IPO','Upcoming open & close dates',mainboardIPO.length,'#555555',mainboardBody,'https://ipowatch.in','ipowatch.in ↗')}
-    ${panel('','Mainboard IPO Listing','Listing date · ISIN · exchange symbols',listingIPO.length,'#1a7a4a',listingBody,'https://www.nseindia.com/market-data/all-upcoming-issues-ipo','nseindia.com ↗')}
     ${panel('','Grey Market Premium','Unofficial pre-listing market prices',gmp.length,'#0d47a1',gmpBody,'https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/','ipowatch.in ↗')}
-    ${panel('','Subscription Status','Live subscription data · Mainboard only',subs.length,'#6a1b9a',subsBody,'https://ipowatch.in/ipo-subscription-status-today/','ipowatch.in ↗')}
     ${panel('','Recently Listed IPOs','Performance since listing date · Mainboard only',listed.length,'#1a7a4a',listedBody,'https://www.moneycontrol.com/ipo/listed-ipos/mainline/','moneycontrol.com ↗')}
     ${buildIPORegistrarsSection()}
     ${buildIPOApplyGuide()}
